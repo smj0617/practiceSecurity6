@@ -1147,3 +1147,309 @@ ApiV1PostControllerTest > 글 작성, without authorization header FAILED
   - A. `/api/v1/adm/members`가 먼저 `/api/*/**`의 `authenticated()`에 걸려 "로그인만 했으면 통과"가 됩니다. `user1`도 관리자 API를 쓰게 됩니다. 좁은 규칙이 넓은 규칙보다 위에 있어야 합니다.
 - Q. 로그아웃을 왜 로그인 없이 허용하나요?
   - A. 로그아웃은 쿠키(`apiKey`, `accessToken`)를 지우는 API입니다. `apiKey`가 바뀌었거나 잘못된 쿠키를 가진 사람도 쿠키를 지워야 다시 로그인할 수 있습니다. 로그인을 요구하면 그런 사람은 영원히 로그아웃하지 못합니다.
+
+## 커밋 008: 인증은 필터에서 한 번만 하고, `Rq`는 그 결과를 들고만 있는다 (121~122강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/rq/Rq.java` | `getActor()` 안의 인증 로직 55줄 삭제. 대신 필터가 넣어 주는 `actor` 필드와 getter·setter. `@RequestScope` 추가. `MemberService` 의존성과 import 정리 |
+| `src/main/java/com/back/global/security/CustomAuthenticationFilter.java` | 인증한 회원을 `rq.setActor(member)`로 `Rq`에 넣는 1줄 |
+
+121강은 규칙을 한 줄 지웠다가 다시 넣는 강의라 최종 코드가 바뀌지 않습니다. 그래서 커밋하지 않고 아래에 실험 결과로 남겼습니다.
+
+### 121강 메모: 글 상세보기를 로그인 필수로 바꿨다가 원상복구 (코드 커밋 없음)
+
+선언적 인가가 얼마나 쉬운지 보여 주는 실험입니다. `SecurityConfig`의 허용 목록에서 한 줄만 지웠습니다.
+
+```java
+.requestMatchers(
+        HttpMethod.GET,
+        "/api/*/posts",
+        "/api/*/posts/{id:\\d+}",   // ← 이 줄만 지움
+        "/api/*/posts/{postId:\\d+}/comments",
+        "/api/*/posts/{postId:\\d+}/comments/{id:\\d+}"
+).permitAll()
+```
+
+- 컨트롤러는 한 글자도 고치지 않았는데, `GET /api/v1/posts/1`이 [`/api/*/**` → `authenticated()`] 규칙으로 내려가 **로그인 필수**가 됐습니다.
+- 테스트는 2개가 실패했습니다. 둘 다 인증 정보 없이 글 상세를 부르는 테스트입니다.
+
+```
+ApiV1PostControllerTest > 글 단건조회 FAILED
+    java.lang.AssertionError: No handler
+ApiV1PostControllerTest > 글 단건조회, 404 FAILED
+    java.lang.AssertionError: No handler
+39 tests completed, 2 failed
+```
+
+- Swagger에서 확인한 결과입니다.
+
+Authorize 없이 `GET /api/v1/posts/1`: 401 `401-1 로그인 후 이용해주세요.`
+
+![121 익명](docs/images/008-121-post-anon.png)
+
+`user1`로 Authorize하고 `GET /api/v1/posts/1`: 200
+
+![121 user1](docs/images/008-121-post-user1.png)
+
+- 확인한 뒤 그 줄을 다시 넣어 원상복구했습니다(참고 코드도 121-2 커밋에서 원상복구). 글 상세는 공개 API여야 하기 때문입니다.
+- 핵심: "어떤 API가 로그인이 필요한가"를 **`SecurityConfig` 한 곳에서** 한눈에 보고, 한 줄로 바꿀 수 있습니다. 컨트롤러마다 흩어져 있던 전과 비교하면 관리가 훨씬 쉽습니다.
+
+### 왜 바꾸나 (122강)
+
+- 지금 인증은 **두 번** 일어납니다.
+  1. `CustomAuthenticationFilter`가 `apiKey`·`accessToken`으로 회원을 알아냄(practiceSecurity5 커밋 015)
+  2. 컨트롤러가 `rq.getActor()`를 부르면, 그 안에서 **똑같은 일을 처음부터 다시** 함(헤더·쿠키 읽기 → 토큰 해석 → 필요하면 DB 조회 → 필요하면 토큰 재발급)
+- 두 번 하면 생기는 문제
+  - 토큰이 만료된 요청은 DB 조회와 토큰 재발급도 두 번 합니다. practiceSecurity5 커밋 015에서 본 "`Set-Cookie: accessToken`이 2번 내려오는" 현상이 이것입니다.
+  - 같은 인증 코드가 두 곳에 있어서, 인증 방식을 바꾸면 두 곳을 똑같이 고쳐야 합니다.
+- 커밋 007부터 로그인이 필요한 API는 시큐리티가 입구에서 막으므로, 컨트롤러에 도착한 요청은 **이미 필터가 인증을 끝낸 요청**입니다. 다시 할 이유가 없습니다.
+- 그래서 필터가 알아낸 회원을 `Rq`에 넣어 두고(`rq.setActor(member)`), `rq.getActor()`는 그것을 **꺼내 주기만** 하도록 바꿉니다.
+
+**왜 `@RequestScope`가 꼭 필요해지나**
+
+- 전의 `Rq`는 필드에 요청마다 다른 값을 저장하지 않았습니다. `getActor()`가 부를 때마다 계산해서 돌려줬을 뿐입니다.
+- 이제 `actor`라는 **필드에 이번 요청의 회원을 저장**합니다. 이 필드는 요청마다 달라야 합니다.
+- `@Component`만 있으면 스프링은 `Rq` 객체를 앱 전체에서 **하나만**(싱글톤) 만듭니다. 그러면 user1의 요청이 넣은 `actor`를 동시에 처리 중인 user2의 요청이 읽을 수 있습니다. 남의 이름으로 글이 써지는 심각한 문제입니다.
+- `@RequestScope`를 붙이면 **요청마다 새 `Rq` 객체**가 만들어지고 요청이 끝나면 버려집니다(practiceSecurity2 31~32강). 그래서 `actor`가 다른 요청과 섞이지 않습니다.
+- 필터와 컨트롤러는 싱글톤인데 어떻게 요청마다 다른 `Rq`를 쓰나: 둘에게 주입되는 것은 진짜 `Rq`가 아니라 **프록시**(대리 객체)입니다. 프록시는 메서드가 불릴 때마다 "지금 처리 중인 요청의 `Rq`"를 찾아 연결해 줍니다. 그래서 필터가 `setActor`한 그 `Rq`를 같은 요청의 컨트롤러가 `getActor`로 읽습니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 008 커밋 시점의 파일 기준입니다.
+
+**`Rq.java`**: import
+
+- 왜 바뀌었나: 인증 로직을 지우면서 거기서만 쓰던 것들이 빠지고, 새로 쓰는 애너테이션 세 개가 들어왔습니다.
+
+전 (007):
+
+```java
+ 3  import com.back.domain.member.member.entity.Member;
+ 4  import com.back.domain.member.member.service.MemberService;
+ 5  import com.back.global.exception.ServiceException;
+ 6  import jakarta.servlet.http.Cookie;
+ 7  import jakarta.servlet.http.HttpServletRequest;
+ 8  import jakarta.servlet.http.HttpServletResponse;
+ 9  import lombok.RequiredArgsConstructor;
+10  import org.springframework.stereotype.Component;
+11
+12  import java.util.Arrays;
+13  import java.util.Map;
+14  import java.util.Optional;
+```
+
+후 (008):
+
+```java
+ 3  import com.back.domain.member.member.entity.Member;
+ 4  import jakarta.servlet.http.Cookie;
+ 5  import jakarta.servlet.http.HttpServletRequest;
+ 6  import jakarta.servlet.http.HttpServletResponse;
+ 7  import lombok.Getter;
+ 8  import lombok.RequiredArgsConstructor;
+ 9  import lombok.Setter;
+10  import org.springframework.stereotype.Component;
+11  import org.springframework.web.context.annotation.RequestScope;
+12
+13  import java.util.Arrays;
+14  import java.util.Optional;
+```
+
+- 빠진 것
+  - 전의 **[4]** `MemberService`: 토큰 해석·DB 조회·토큰 발급에 쓰던 의존성입니다. 그 일을 필터가 하므로 `Rq`는 더 이상 회원 서비스를 알 필요가 없습니다.
+  - 전의 **[5]** `ServiceException`: `401-1`, `401-2`, `401-3`을 던지던 곳이 모두 지워졌습니다. 이 예외들은 이제 필터(`401-2`, `401-3`)와 시큐리티(`401-1`)가 냅니다.
+  - 전의 **[13]** `Map`: 토큰 내용(payload)을 받던 타입입니다. 토큰 해석 코드가 빠지면서 필요 없어졌습니다.
+- 남은 것: **[3]** `Member`는 새 필드 `actor`의 타입으로 계속 씁니다. **[4~6]** `Cookie`, 요청·응답은 아래의 헤더·쿠키 메서드가 계속 씁니다.
+- 들어온 것: **[7]** `@Getter`, **[9]** `@Setter`는 `actor` 필드에, **[11]** `@RequestScope`는 클래스에 붙입니다.
+
+**`Rq.java`**: 클래스 선언과 필드
+
+- 왜 바뀌었나: 위 "왜 `@RequestScope`가 꼭 필요해지나" 그대로입니다. 그리고 `MemberService` 필드는 위 import와 같은 이유로 빠집니다.
+
+전 (007):
+
+```java
+16  @Component
+17  @RequiredArgsConstructor
+18  public class Rq {
+19      private final MemberService memberService;
+20      private final HttpServletRequest req;
+21      private final HttpServletResponse resp;
+```
+
+후 (008):
+
+```java
+16  @RequestScope
+17  @Component
+18  @RequiredArgsConstructor
+19  public class Rq {
+20      private final HttpServletRequest req;
+21      private final HttpServletResponse resp;
+22
+23      @Getter
+24      @Setter
+25      private Member actor;
+```
+
+- **[16]** 추가된 줄입니다. 요청마다 새 `Rq`를 만들게 합니다. 없으면 `actor` 필드를 모든 요청이 함께 쓰게 됩니다.
+- 전의 **[19]** `MemberService` 필드를 지웠습니다. `@RequiredArgsConstructor`가 만드는 생성자에서도 자동으로 빠집니다.
+  - 부수 효과로 `Rq → MemberService` 의존이 끊깁니다. practiceSecurity5 커밋 013의 순환 참조 고리(`필터 → Rq → MemberService → …`) 중 한 칸이 아예 없어진 셈입니다.
+- **[23~25]** 추가된 필드입니다. 이번 요청을 보낸 회원입니다.
+  - `final`이 아닌 이유: 객체가 만들어질 때(요청 시작)는 아직 누구인지 모르고, 필터가 인증한 **뒤에** 넣기 때문입니다. 그래서 생성자가 아니라 setter로 받습니다.
+  - **[23]** `@Getter`가 `getActor()`를 만듭니다. 메서드 이름이 전과 같아서 `rq.getActor()`를 부르던 컨트롤러 7곳을 **한 줄도 고치지 않아도** 됩니다.
+  - **[24]** `@Setter`가 `setActor(Member)`를 만듭니다. 필터가 부릅니다.
+  - 인증 정보 없이 온 요청(글 목록 등 공개 API)에서는 필터가 [123]까지 가지 않으므로 `actor`는 `null`입니다. 공개 API의 컨트롤러는 `getActor()`를 부르지 않으므로 문제없습니다.
+
+**`Rq.java`**: `getActor()` 메서드
+
+- 왜 빠졌나: 이 메서드가 하던 일(헤더·쿠키에서 인증 정보 꺼내기 → 형식 검사 → 토큰 해석 → DB 조회 → 토큰 재발급)은 `CustomAuthenticationFilter.work()`가 **같은 순서로 똑같이** 하고 있습니다. 컨트롤러에 도착하기 전에 이미 끝난 일을 다시 하는 코드라서 통째로 지우고, 결과만 [23~25]의 필드로 받습니다.
+
+전 (007):
+
+```java
+23      public Member getActor() {
+24          String apiKey;
+25          String accessToken;
+26
+27          String headerAuthorization = getHeader("Authorization", "");
+28
+29          if (!headerAuthorization.isBlank()) {
+30              if (!headerAuthorization.startsWith("Bearer "))
+31                  throw new ServiceException("401-2", "Authorization 헤더가 Bearer 형식이 아닙니다.");
+32
+33              String[] headerAuthorizationBits = headerAuthorization.split(" ", 3);
+34
+35              apiKey = headerAuthorizationBits[1];
+36              accessToken = headerAuthorizationBits.length == 3 ? headerAuthorizationBits[2] : "";
+37          } else {
+38              apiKey = getCookieValue("apiKey", "");
+39              accessToken = getCookieValue("accessToken", "");
+40          }
+41
+42          if (apiKey.isBlank())
+43              throw new ServiceException("401-1", "로그인 후 이용해주세요.");
+44
+45          Member member = null;
+46          boolean isAccessTokenExists = !accessToken.isBlank();
+47          boolean isAccessTokenValid = false;
+48
+49          if (isAccessTokenExists) {
+50              Map<String, Object> payload = memberService.payload(accessToken);
+51
+52              if (payload != null) {
+53                  int id = (int) payload.get("id");
+54                  String username = (String) payload.get("username");
+55                  String name = (String) payload.get("name");
+56
+57                  member = new Member(id, username, name);
+58
+59                  isAccessTokenValid = true;
+60              }
+61          }
+62
+63          if (member == null) {
+64              member = memberService
+65                      .findByApiKey(apiKey)
+66                      .orElseThrow(() -> new ServiceException("401-3", "API 키가 유효하지 않습니다."));
+67          }
+68
+69          if (isAccessTokenExists && !isAccessTokenValid) {
+70              String actorAccessToken = memberService.genAccessToken(member);
+71
+72              setCookie("accessToken", actorAccessToken);
+73              setHeader("Authorization", actorAccessToken);
+74          }
+75
+76          return member;
+77      }
+78
+```
+
+후 (008): 없음. [23~25]의 `actor` 필드와 `@Getter`가 대신합니다.
+
+- 전의 **[23~78]** 전부를 지웠습니다. 각 부분이 지금 어디서 처리되는지입니다.
+
+| 지운 부분(전) | 하던 일 | 이제 하는 곳 |
+|---|---|---|
+| [27~40] | 헤더 또는 쿠키에서 `apiKey`, `accessToken` 꺼내기 | 필터 `work()`의 같은 코드 |
+| [30~31] | `Bearer` 형식이 아니면 `401-2` | 필터(예외를 필터가 잡아 응답) |
+| [42~43] | `apiKey`가 없으면 `401-1` | 시큐리티의 `authenticated()` + `authenticationEntryPoint`(커밋 005, 007) |
+| [45~61] | 토큰이 유효하면 DB 없이 `Member` 생성 | 필터 |
+| [63~67] | 아니면 `apiKey`로 DB 조회, 없으면 `401-3` | 필터 |
+| [69~74] | 토큰이 무효였으면 재발급 | 필터 |
+| [76] | 회원 돌려주기 | `@Getter`가 만든 `getActor()` |
+
+- 아래쪽 `getHeader`, `setHeader`, `getCookieValue`, `setCookie`, `deleteCookie`는 그대로입니다. 필터와 로그인·로그아웃이 계속 씁니다.
+
+**`CustomAuthenticationFilter.java`**: 인증 결과를 `Rq`에 넣기
+
+- 왜 추가했나: `Rq.getActor()`가 더 이상 직접 계산하지 않으므로, 누군가 값을 넣어 줘야 합니다. 인증을 하는 곳이 이 필터이므로 인증이 끝난 바로 이 자리에서 넣습니다.
+
+전 (007):
+
+```java
+116          if (isAccessTokenExists && !isAccessTokenValid) {
+117              String actorAccessToken = memberService.genAccessToken(member);
+118
+119              rq.setCookie("accessToken", actorAccessToken);
+120              rq.setHeader("Authorization", actorAccessToken);
+121          }
+122
+123          Collection<? extends GrantedAuthority> authorities = member.isAdmin() ?
+```
+
+후 (008):
+
+```java
+116          if (isAccessTokenExists && !isAccessTokenValid) {
+117              String actorAccessToken = memberService.genAccessToken(member);
+118
+119              rq.setCookie("accessToken", actorAccessToken);
+120              rq.setHeader("Authorization", actorAccessToken);
+121          }
+122
+123          rq.setActor(member);
+124
+125          Collection<? extends GrantedAuthority> authorities = member.isAdmin() ?
+```
+
+- **[123]** 추가된 줄입니다. 인증한 회원을 이번 요청의 `Rq`에 넣습니다.
+  - 위치가 여기인 이유: 이 줄에 오는 요청은 인증에 **성공한** 요청뿐입니다. 인증 정보가 없으면 위에서 `return`했고, `apiKey`가 틀리면 `401-3`으로 끝났습니다.
+  - 시큐리티에 넣는 정보(`SecurityContext`, 커밋 002)와 우리 코드가 쓰는 정보(`Rq.actor`)를 같은 자리에서 같은 `member`로 채우므로 둘이 어긋날 일이 없습니다.
+- **[124]** 빈 줄입니다.
+- **[125]** 그대로입니다(2줄 밀림).
+
+**테스트 결과**: `./gradlew test` 전체 통과 (39개, 개수 그대로). 컨트롤러는 같은 `rq.getActor()`를 부르고 같은 회원을 받으므로 응답이 바뀌지 않습니다.
+
+**실제 서버에서 확인한 것**
+
+| 요청 | 결과 |
+|---|---|
+| `GET /api/v1/members/me` + `Bearer user1` | 200, user1(id 3) |
+| `GET /api/v1/members/me` + `Bearer user1 wrong-token` | 200, `Set-Cookie: accessToken=…` **1번**(전에는 2번), `Authorization` 응답 헤더 |
+| `POST /api/v1/posts` + `Bearer user1` | 201 |
+| `GET /api/v1/members/me` + `Bearer user2` (user1 요청 직후) | 200, user2(id 4). 앞 요청의 `actor`가 남아 있지 않음 |
+| `GET /api/v1/adm/members` + `Bearer admin` | 200 |
+| `GET /api/v1/members/me` (인증 정보 없음) | 401-1 |
+| `GET /api/v1/posts/1` (인증 정보 없음) | 200 |
+
+- 둘째 줄이 이번 커밋의 눈에 보이는 효과입니다. 토큰 재발급이 필터에서 한 번만 일어납니다.
+
+**결과 화면**: 122강은 API 응답이 바뀌지 않아 diff를 캡처했습니다.
+
+![008 diff](docs/images/008-diff.png)
+
+### 확인 질문과 답
+
+- Q. `@RequestScope`를 빼면 어떻게 되나요?
+  - A. `Rq`가 앱 전체에 하나만 생기고, `actor` 필드를 모든 요청이 공유합니다. user1의 요청을 처리하는 도중 user2의 요청이 들어와 `setActor`하면, user1의 컨트롤러가 `getActor()`로 user2를 받을 수 있습니다. 요청이 하나씩 오는 테스트에서는 잘 드러나지 않아서 더 위험합니다.
+- Q. 필터는 싱글톤인데 `@RequestScope`인 `Rq`를 어떻게 주입받나요?
+  - A. 필터가 받는 것은 `Rq` 프록시입니다. 프록시는 메서드가 불릴 때 "지금 요청의 `Rq`"를 찾아 그쪽으로 넘겨 줍니다. 그래서 필터의 `rq.setActor()`와 컨트롤러의 `rq.getActor()`가 같은 요청이면 같은 `Rq` 객체를 봅니다.
+- Q. 컨트롤러 코드를 하나도 안 고쳤는데 어떻게 동작하나요?
+  - A. `@Getter`가 만드는 메서드 이름이 `getActor()`라서, 전의 메서드와 이름·반환 타입이 같습니다. 부르는 쪽은 안에서 계산하는지 필드를 꺼내는지 알 필요가 없습니다.
+- Q. 그러면 `SecurityContext`와 `Rq.actor`에 같은 회원이 두 번 저장되는 것 아닌가요?
+  - A. 맞습니다. 그래서 다음 123강에서는 `Rq.actor` 필드를 다시 없애고, `getActor()`가 `SecurityContext`의 `SecurityUser`(커밋 003에서 `id`, `name`을 담아 둔 것)로부터 `Member`를 만들어 돌려주게 바꿉니다. 이 저장소의 범위는 122강까지라 여기서 멈춥니다.
