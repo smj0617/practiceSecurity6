@@ -1,8 +1,8 @@
-# praticeSecurity6 스프링부트 인증·인가 (113~122강)
+# practiceSecurity6 스프링부트 인증·인가 (113~122강)
 
 - 수업: https://www.slog.gg/p/14181
 - 참고 코드: [jhs512/p-14181-2](https://github.com/jhs512/p-14181-2)
-- 시작점: [praticeSecurity5](https://github.com/smj0617/praticeSecurity5)의 `015` 커밋 상태 (76~112강 결과)
+- 시작점: [practiceSecurity5](https://github.com/smj0617/practiceSecurity5)의 `015` 커밋 상태 (76~112강 결과)
 
 ## 실행 방법
 
