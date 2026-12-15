@@ -169,3 +169,176 @@
   - A. 위쪽의 "둘 다 없으면 `filterChain.doFilter` 후 `return`"에 걸려 [121~136]까지 내려오지 않습니다. 그래서 `SecurityContext`는 비어 있고, 시큐리티는 이 요청을 "익명 사용자"로 봅니다.
 - Q. 사용자 A의 요청을 처리하는 도중에 사용자 B의 요청이 오면, B가 A로 인식될 수 있나요?
   - A. 없습니다. `SecurityContext`는 요청(스레드)마다 따로 있고, 요청이 끝나면 비워집니다.
+
+## 커밋 003: 시큐리티의 `User`에는 `id`·`name` 자리가 없어서 `SecurityUser`를 만든다 (115~117강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/security/SecurityUser.java` | 새 파일. 시큐리티의 `User`를 상속하고 `id`, `name` 필드를 더한 클래스 |
+| `src/main/java/com/back/global/security/CustomAuthenticationFilter.java` | `new User(…)` → `new SecurityUser(…)`. 회원의 `id`, `name`도 함께 넘김. `User` import 1줄 삭제 |
+
+116강과 117강은 코드가 없는 개념 강의라 아래에 메모로 남겼습니다.
+
+### 왜 바꾸나 (115강)
+
+- 커밋 002에서 `SecurityContext`에 넣은 것은 시큐리티의 기본 `User`입니다. 이 클래스가 담을 수 있는 것은 `username`, `password`, 권한 목록뿐입니다.
+- 그런데 우리 서비스에서 "지금 요청한 사람"에 대해 가장 자주 필요한 값은 **회원 번호(`id`)** 와 **이름(`name`)** 입니다. 글을 쓸 때 작성자를 정하는 것도 `id`입니다.
+- `User`에 넣을 자리가 없으면, 나중에 `SecurityContext`에서 꺼냈을 때 `username`만 알 수 있어서 `id`를 알려면 DB를 다시 조회해야 합니다. 액세스 토큰으로 DB 조회를 없앤 의미(practiceSecurity5 커밋 002)가 사라집니다.
+- 그래서 `User`를 상속해 `id`와 `name`을 더한 우리만의 클래스 `SecurityUser`를 만듭니다. 상속했으므로 시큐리티 입장에서는 여전히 `UserDetails`이고, 우리 입장에서는 `id`와 `name`까지 꺼낼 수 있는 객체입니다.
+- 이 값을 실제로 꺼내 쓰는 것은 123강(`Rq.getActor()`가 `SecurityContext`에서 회원을 복원)이고, 지금은 담아 두기만 합니다.
+
+### 116강 메모: JWT 방식에서는 시큐리티의 "인가"만 쓴다 (코드 커밋 없음)
+
+아래 코드를 보고 "비밀번호가 빈 문자열인데 시큐리티가 어떻게 인증하지?"라고 생각할 수 있지만, 오해입니다.
+
+```java
+UserDetails user = new SecurityUser(
+        member.getId(),
+        member.getUsername(),
+        member.getName(),
+        List.of()
+);
+```
+
+- 애초에 인증을 시큐리티가 하지 않습니다. 인증(신원 확인)은 **우리가 우리 방식으로**(`apiKey`, `accessToken`) 합니다.
+- 위의 `user`는 시큐리티가 인증하려고 필요한 것이 아닙니다. 이미 인증된 `Member`를 **시큐리티가 이해하는 모양으로 바꾼 것**일 뿐입니다.
+- 반대로 인가(이 사람이 이 주소에 들어가도 되는가)는 우리 방식이 아니라 **시큐리티 방식**을 따릅니다(119강부터).
+- 강의 원문의 코드는 비밀번호 `""`를 인자로 넘기는 5개짜리 생성자입니다. 참고 코드와 이 저장소는 비밀번호를 `SecurityUser` 생성자 안에서 `""`로 고정해서 인자가 4개입니다. 의미는 같습니다.
+
+| 기능 | 누가 하나 | 어디서 |
+|---|---|---|
+| 인증: 이 요청을 보낸 사람이 누구인가 | 우리 | `CustomAuthenticationFilter`의 `accessToken`·`apiKey` 확인 |
+| 인증 결과 전달 | 우리 | `SecurityUser` → `Authentication` → `SecurityContext` |
+| 인가: 이 주소에 들어가도 되는가 | 시큐리티 | `SecurityConfig`의 `authorizeHttpRequests` |
+
+### 117강 메모: 시큐리티가 말하는 인증·인가·로그인 (코드 커밋 없음)
+
+| 용어 | 뜻 | 질문으로 바꾸면 |
+|---|---|---|
+| 인증 | **매 요청마다** 요청에 담긴 인증 정보가 유효한지 확인하고, 그 정보로 요청을 보낸 사람이 누구인지 알아내는 일 | "이 요청을 보낸 너는 누구니?" |
+| 인가 | **매 요청마다** 인증이 끝난 뒤, 그 사용자가 지금 주소(URL)에 접근할 권한이 있는지 확인하는 일 | "네가 누구인지는 알겠고, 네 권한으로 거기 갈 수 있니?" |
+| 로그인 | 클라이언트가 `username`, `password`를 서버에 보내 **인증 정보**(`apiKey`, `accessToken`)를 받아 오는 일 | "신분증을 발급해 주세요" |
+
+- 인증과 로그인은 다릅니다. 로그인은 처음 한 번 신분증을 받는 일이고, 인증은 그 뒤 **모든 요청마다** 신분증을 확인하는 일입니다.
+- "글 수정은 작성자만 할 수 있다"도 넓은 의미의 인가이지만, 시큐리티가 말하는 인가는 아닙니다. 시큐리티의 인가는 **주소(액션 메서드)에 들어갈 수 있는지**만 봅니다. 작성자 확인처럼 데이터에 따라 달라지는 검사는 지금처럼 우리 코드(`post.checkActorCanModify(actor)`)가 계속 합니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 003 커밋 시점의 파일 기준입니다.
+
+**`SecurityUser.java`** (새 파일)
+
+- 왜 추가했나: 시큐리티의 `User`는 `username`, 비밀번호, 권한만 담습니다. 이 파일이 없으면 `SecurityContext`에서 꺼낸 정보로는 회원 번호를 알 수 없어서, 컨트롤러가 `username`으로 DB를 다시 조회해야 합니다.
+- 왜 `Member`에 `UserDetails`를 구현하지 않고 클래스를 따로 만들었나: `Member`는 DB 테이블과 연결된 엔티티입니다. 여기에 시큐리티 인터페이스를 얹으면 도메인 코드가 시큐리티에 묶입니다. 시큐리티와 맞닿는 부분을 `global.security` 안의 작은 클래스 하나로 모아 두려는 것입니다.
+
+```java
+ 1  package com.back.global.security;
+ 2
+ 3  import lombok.Getter;
+ 4  import org.springframework.security.core.GrantedAuthority;
+ 5  import org.springframework.security.core.userdetails.User;
+ 6
+ 7  import java.util.Collection;
+ 8
+ 9  @Getter
+10  public class SecurityUser extends User {
+11      private final int id;
+12      private final String name;
+13
+14      public SecurityUser(
+15              int id,
+16              String username,
+17              String name,
+18              Collection<? extends GrantedAuthority> authorities
+19      ) {
+20          super(username, "", authorities); // 우리의 시나리오(REST API)에서는 이 객체의 비밀번호 필드를 활용할 일이 없다.
+21          this.id = id;
+22          this.name = name;
+23      }
+24  }
+```
+
+- **[1]** 필터, 설정과 같은 `global.security` 패키지에 둡니다. 시큐리티와 우리 코드를 잇는 클래스이기 때문입니다.
+- **[3]** `@Getter`(롬복)의 import입니다. [9]에서 쓰기 때문에 필요합니다.
+- **[4]** `GrantedAuthority`: 시큐리티에서 "권한 하나"를 나타내는 인터페이스입니다(예: `ROLE_ADMIN`). 생성자 인자 [18]의 타입으로 쓰기 때문에 필요합니다.
+- **[5]** 상속할 시큐리티의 `User`입니다. [10]의 `extends User` 때문에 필요합니다. 커밋 002에서는 필터가 이 클래스를 import했는데, 이제 `User`를 직접 아는 곳이 이 파일로 옮겨 왔습니다.
+- **[7]** 권한 목록의 타입 `Collection`입니다. `List`가 아닌 이유는 부모 `User`의 생성자가 `Collection`을 받기 때문입니다. `List`로 좁히면 `Set`으로 권한을 넘기는 코드를 막게 됩니다.
+- **[9]** `getId()`, `getName()`을 만들어 줍니다. 이것이 없으면 [11~12]에 값을 담아도 밖에서 꺼낼 방법이 없습니다. `getUsername()`, `getAuthorities()`는 부모 `User`에 이미 있어서 따로 만들지 않습니다.
+- **[10]** `User`를 상속합니다. `User`가 `UserDetails`를 구현하고 있으므로 `SecurityUser`도 `UserDetails`입니다. 그래서 시큐리티가 요구하는 자리에 그대로 넣을 수 있습니다.
+- **[11~12]** `User`에 없어서 더한 두 필드입니다. 만든 뒤 바뀔 일이 없어서 `final`입니다. `id`는 `Member`의 `id`와 같은 `int`입니다.
+- **[14~19]** 생성자입니다. 받는 값은 `id`, `username`, `name`, 권한 목록 네 가지이고 **비밀번호는 받지 않습니다**.
+  - **[18]** `Collection<? extends GrantedAuthority>`는 "`GrantedAuthority`이거나 그 자식 타입의 묶음"이라는 뜻입니다. 부모 `User`의 생성자가 받는 타입과 똑같이 맞춘 것입니다.
+- **[20]** 부모(`User`) 생성자를 부릅니다. 비밀번호 자리에 `""`를 고정으로 넣습니다. 주석대로 REST API에서는 이 객체의 비밀번호를 쓸 일이 없기 때문입니다. `User`는 비밀번호로 `null`을 받지 않아서 빈 문자열을 씁니다. 커밋 002에서 필터가 넘기던 `""`가 이 안으로 들어온 셈입니다.
+- **[21~22]** 더한 두 필드를 채웁니다. `final` 필드라서 생성자에서 반드시 한 번 넣어야 하고, 넣지 않으면 컴파일 오류가 납니다.
+
+**`CustomAuthenticationFilter.java`**: import
+
+- 왜 빠졌나: 아래 "사용자 객체 만들기"에서 `new User(…)`가 `new SecurityUser(…)`로 바뀌면서, 필터 안에 `User`라는 이름을 쓰는 곳이 하나도 남지 않았습니다. 쓰지 않는 import는 지웁니다.
+
+전 (002):
+
+```java
+15  import org.springframework.security.core.context.SecurityContextHolder;
+16  import org.springframework.security.core.userdetails.User;
+17  import org.springframework.security.core.userdetails.UserDetails;
+```
+
+후 (003):
+
+```java
+15  import org.springframework.security.core.context.SecurityContextHolder;
+16  import org.springframework.security.core.userdetails.UserDetails;
+```
+
+- 전의 **[16]** `User` import를 지웠습니다. 필터가 더는 `User`를 직접 만들지 않기 때문입니다. `SecurityUser`는 필터와 같은 패키지라서 import가 필요 없습니다. 이 한 줄 때문에 아래 줄 번호가 1씩 당겨집니다.
+
+**`CustomAuthenticationFilter.java`**: 사용자 객체 만들기
+
+- 왜 바꿨나: 필터는 이 시점에 인증된 `member`의 `id`와 `name`을 이미 알고 있습니다. 그런데 전의 코드는 `username`만 넘겨서 나머지를 버리고 있었습니다. 알고 있는 값을 버리지 않고 `SecurityContext`까지 실어 보내려고 `SecurityUser`로 바꿉니다.
+
+전 (002):
+
+```java
+121          UserDetails user = new User(
+122                  member.getUsername(),
+123                  "",
+124                  List.of()
+125          );
+```
+
+후 (003):
+
+```java
+120          UserDetails user = new SecurityUser(
+121                  member.getId(),
+122                  member.getUsername(),
+123                  member.getName(),
+124                  List.of()
+125          );
+```
+
+- **[120]** 만드는 클래스가 `User`에서 `SecurityUser`로 바뀌었습니다. 변수 타입은 그대로 `UserDetails`입니다. 아래의 `user.getPassword()`, `user.getAuthorities()`가 `UserDetails`의 메서드라서 고칠 필요가 없습니다.
+- **[121]** 추가된 줄입니다. 회원 번호를 넘깁니다. 토큰이 유효했으면 토큰의 `id`, 아니면 DB에서 찾은 회원의 `id`입니다. 글 작성자 지정, 본인 확인처럼 "누구인지"를 쓰는 코드가 실제로 필요로 하는 값이 `username`이 아니라 `id`이기 때문에 넣습니다.
+- **[122]** 그대로입니다(`username`).
+- **[123]** 바뀐 줄입니다. 전에는 이 자리가 비밀번호 `""`였습니다.
+  - `""`가 빠진 이유: 비밀번호는 언제나 빈 문자열이라 부르는 쪽이 매번 적을 필요가 없습니다. 그래서 `SecurityUser` 생성자 안(`super(username, "", authorities)`)으로 옮겼습니다. 부르는 쪽에서 실수로 진짜 비밀번호를 넘길 여지도 없어집니다.
+  - `member.getName()`이 들어온 이유: 응답이나 화면에 "누가"를 보여 줄 때 쓰는 값이 이름이기 때문입니다. 토큰에 `name`을 넣어 둔 것(practiceSecurity5 커밋 003)과 같은 이유입니다.
+- **[124]** 그대로입니다. 권한은 아직 빈 목록이고 다음 커밋(118강)에서 채웁니다.
+- **[125]** 그대로입니다. 전체 줄 수는 "import 1줄 삭제, 인자 1줄 추가"라서 140줄 그대로입니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (39개, 개수 그대로). `SecurityContext`에 담기는 객체의 종류만 바뀌었고 아직 아무도 꺼내 쓰지 않으므로 동작은 같습니다.
+
+**결과 화면**: API 응답이 바뀌지 않아 diff를 캡처했습니다.
+
+![003 diff](docs/images/003-diff.png)
+
+### 확인 질문과 답
+
+- Q. `SecurityUser`가 `Member`를 필드로 통째로 갖고 있으면 더 편하지 않나요?
+  - A. `Member`는 JPA 엔티티입니다. 토큰으로 인증한 경우의 `Member`는 `id`, `username`, `name`만 채운 "반쪽" 객체라서 통째로 들고 다니면 나머지 필드가 있는 것처럼 오해하기 쉽습니다. 필요한 값만 따로 담는 편이 분명합니다. 필요할 때 이 값들로 `Member`를 다시 만드는 것이 123강입니다.
+- Q. 변수 타입을 `SecurityUser`가 아니라 `UserDetails`로 둔 이유는 무엇인가요?
+  - A. 이 필터에서는 `getPassword()`, `getAuthorities()`만 쓰는데 둘 다 `UserDetails`에 있습니다. 필요한 만큼만 아는 타입으로 받은 것입니다. 나중에 `id`를 꺼낼 때는 `SecurityContext`에서 꺼낸 principal을 `SecurityUser`로 바꿔(캐스팅) 씁니다.
+- Q. 로그인(`POST /api/v1/members/login`)은 인증인가요?
+  - A. 시큐리티 용어로는 아닙니다. 로그인은 `username`·`password`를 주고 인증 정보(`apiKey`, `accessToken`)를 받는 일이고, 인증은 그 뒤 모든 요청에서 필터가 그 정보를 확인하는 일입니다.
