@@ -951,3 +951,199 @@ Authorize 없이, 후 (005): 시큐리티가 막고 `authenticationEntryPoint`�
   - A. 아직 안 됩니다. 일반 API는 `SecurityConfig`에서 `permitAll()`이라 로그인 안 한 요청도 컨트롤러까지 옵니다. 그 요청을 `401-1`로 막는 것이 지금은 `rq.getActor()`입니다. 이것을 시큐리티로 옮기는 것이 다음 120강입니다.
 - Q. 관리자 판단 기준(`isAdmin()`)은 이제 어디에 남아 있나요?
   - A. `CustomAuthenticationFilter`가 권한을 만들 때(커밋 004) 한 번 씁니다. 컨트롤러는 더 이상 관리자 판단을 직접 하지 않습니다.
+
+## 커밋 007: 로그인이 필요한 API는 시큐리티가 입구에서 막는다 (120강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/security/SecurityConfig.java` | 로그인 없이 쓸 수 있는 API(글·댓글 조회, 로그인, 로그아웃, 회원가입)만 골라 `permitAll()`. 나머지 `/api/*/**`는 `authenticated()`. 그 밖의 주소는 `permitAll()`. `HttpMethod` import 1줄 |
+| `src/test/java/com/back/domain/post/post/controller/ApiV1PostControllerTest.java` | `t10`(인증 정보 없이 글 작성)에서 "컨트롤러가 처리했는지" 확인 2줄 제거 |
+
+- 120강은 참고 코드에서 커밋 두 개(규칙 변경 → 테스트 수정)입니다. 규칙만 바꾸면 테스트 1개가 깨지므로 하나로 합쳤습니다.
+- 참고 코드에서 빠진 `"/favicon.ico"`, `"/h2-console/**"` 규칙은 이 커밋에서도 지웠습니다. 마지막 줄 `anyRequest().permitAll()`이 그 주소들도 허용하기 때문입니다(아래 설명).
+
+### 왜 바꾸나
+
+- 커밋 006까지 관리자용이 아닌 API는 시큐리티가 `/**` 규칙으로 **전부 통과**시켰습니다. 로그인 안 한 사람이 글쓰기를 부르면, 요청이 컨트롤러까지 들어간 뒤에야 `rq.getActor()`가 `401-1`을 던져 막았습니다.
+- 이 방식은 커밋 005의 관리자 확인과 같은 문제를 가집니다. 로그인이 필요한 액션 메서드마다 `rq.getActor()`를 불러야 막히고, 새 API에서 빠뜨리면 그대로 열립니다.
+- 그래서 방향을 뒤집습니다.
+  - 전: 기본은 **허용**, 막을 곳은 컨트롤러가 각자 막음
+  - 후: `/api/` 아래는 기본이 **로그인 필요**, 로그인 없이 써도 되는 곳만 **골라서 허용**
+- 기본을 "막기"로 두면, 허용 목록을 빠뜨렸을 때 생기는 일은 "로그인해야 쓸 수 있다"(불편)이지 "아무나 쓸 수 있다"(보안 사고)가 아닙니다. 실수의 방향이 안전한 쪽이 됩니다.
+
+**로그인 없이 쓸 수 있는 API**
+
+| API | 왜 허용하나 |
+|---|---|
+| `GET /api/v1/posts`, `GET /api/v1/posts/{id}` | 글 목록·상세는 누구나 읽을 수 있어야 함 |
+| `GET /api/v1/posts/{postId}/comments`, `GET …/comments/{id}` | 댓글 목록·상세도 마찬가지 |
+| `/api/v1/members/login` | 로그인하려는 사람은 아직 로그인 전이므로 |
+| `/api/v1/members/logout` | 토큰이 만료돼 인증이 안 되는 사람도 쿠키를 지울 수 있어야 하므로 |
+| `POST /api/v1/members` | 회원가입은 당연히 로그인 전에 하므로 |
+
+### 규칙만 바꿨을 때: 테스트 1개 실패
+
+```
+ApiV1PostControllerTest > 글 작성, without authorization header FAILED
+    java.lang.AssertionError: No handler
+39 tests completed, 1 failed
+```
+
+- `t10`은 인증 정보 없이 `POST /api/v1/posts`를 부르고 `401-1`을 기대합니다.
+- 이제 시큐리티가 컨트롤러 **앞에서** 막으므로 "`ApiV1PostController.write`가 처리했다"는 확인이 `No handler`로 실패합니다. 상태 코드·`resultCode`·`msg`는 커밋 005의 `authenticationEntryPoint`가 같은 값(`401-1 로그인 후 이용해주세요.`)으로 써 주므로 그대로 통과합니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 007 커밋 시점의 파일 기준입니다.
+
+**`SecurityConfig.java`**: import
+
+- 왜 추가했나: 아래 [24], [35]에서 "GET 요청일 때만", "POST 요청일 때만"처럼 HTTP 메서드로 규칙을 나누는 데 쓰는 `HttpMethod`입니다. 같은 주소 `/api/v1/posts`라도 읽기(GET)는 허용하고 쓰기(POST)는 로그인을 요구해야 하기 때문입니다.
+
+전 (006):
+
+```java
+ 5  import org.springframework.context.annotation.Configuration;
+ 6  import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+```
+
+후 (007):
+
+```java
+ 5  import org.springframework.context.annotation.Configuration;
+ 6  import org.springframework.http.HttpMethod;
+ 7  import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+```
+
+- **[6]** 추가된 import입니다. 아래 줄 번호가 1씩 밀립니다.
+
+**`SecurityConfig.java`**: 인가 규칙
+
+- 왜 바꿨나: 위 "왜 바꾸나"의 방향 전환(기본 허용 → `/api/` 아래 기본 로그인 필요)을 규칙으로 옮긴 것입니다.
+
+전 (006):
+
+```java
+21                  .authorizeHttpRequests(
+22                          auth -> auth
+23                                  .requestMatchers("/favicon.ico").permitAll()
+24                                  .requestMatchers("/h2-console/**").permitAll()
+25                                  .requestMatchers("/api/*/adm/**").hasRole("ADMIN")
+26                                  .requestMatchers("/**").permitAll()
+27                                  .anyRequest().authenticated()
+28                  )
+```
+
+후 (007):
+
+```java
+21                  .authorizeHttpRequests(
+22                          auth -> auth
+23                                  .requestMatchers(
+24                                          HttpMethod.GET,
+25                                          "/api/*/posts",
+26                                          "/api/*/posts/{id:\\d+}",
+27                                          "/api/*/posts/{postId:\\d+}/comments",
+28                                          "/api/*/posts/{postId:\\d+}/comments/{id:\\d+}"
+29                                  ).permitAll()
+30                                  .requestMatchers(
+31                                          "/api/*/members/login",
+32                                          "/api/*/members/logout"
+33                                  ).permitAll()
+34                                  .requestMatchers(
+35                                          HttpMethod.POST,
+36                                          "/api/*/members"
+37                                  ).permitAll()
+38                                  .requestMatchers("/api/*/adm/**").hasRole("ADMIN")
+39                                  .requestMatchers("/api/*/**").authenticated()
+40                                  .anyRequest().permitAll()
+41                  )
+```
+
+- 전의 **[23~24]** `favicon.ico`, `h2-console/**` 허용이 빠졌습니다. 새 [40] `anyRequest().permitAll()`이 `/api/`가 아닌 주소를 모두 허용하므로 따로 적을 필요가 없어졌습니다.
+- **[23~29]** 추가된 규칙입니다. **GET 요청이고** 주소가 네 모양 중 하나면 허용합니다. 글·댓글을 읽는 API입니다.
+  - **[24]** `HttpMethod.GET`: 이 규칙을 GET에만 적용합니다. 그래서 같은 주소에 오는 POST(글쓰기), PUT(수정), DELETE(삭제)는 이 규칙에 맞지 않고 아래 [39]로 내려가 로그인을 요구받습니다.
+  - **[26]** `{id:\\d+}`: 경로 변수 `id`가 **숫자(`\d+`)일 때만** 맞습니다. 자바 문자열 안이라 역슬래시를 두 번 씁니다. 숫자로 제한한 이유는 `/api/v1/posts/abc` 같은 엉뚱한 주소까지 허용 목록에 넣지 않기 위해서입니다. 이런 주소는 [39]로 가서 401이 됩니다.
+  - **[27~28]** 댓글 목록·상세입니다. `postId`, `id` 모두 숫자만 맞습니다.
+- **[30~33]** 추가된 규칙입니다. 로그인·로그아웃은 **메서드에 상관없이** 허용합니다. 로그인은 로그인 전에 부르는 API이고, 로그아웃은 토큰이 만료돼도 쿠키를 지울 수 있어야 하기 때문입니다. HTTP 메서드를 지정하지 않으면 모든 메서드에 맞습니다.
+- **[34~37]** 추가된 규칙입니다. `POST /api/*/members`(회원가입)만 허용합니다. 같은 주소에 다른 메서드가 생기면(예: 회원 목록 GET) 그것은 로그인이 필요해야 하므로 POST로 한정합니다.
+- **[38]** 그대로입니다(커밋 005). 위치가 [39] **위**여야 합니다. [39]가 먼저 오면 관리자용 주소도 "로그인만 하면 통과"가 되어 `user1`도 관리자 API를 쓰게 됩니다.
+- **[39]** 바뀐 줄입니다(전의 [26] `/**` `permitAll()` 자리). 위에서 허용하지 않은 **`/api/` 아래 모든 주소는 로그인이 필요**합니다.
+  - `authenticated()`는 `SecurityContext`에 인증 정보가 있는지만 봅니다. 커밋 002에서 필터가 넣어 준 바로 그 정보입니다. 권한(`ROLE_ADMIN`)은 보지 않습니다.
+  - 인증 정보 없는 요청이 여기 걸리면 시큐리티가 `authenticationEntryPoint`(커밋 005)를 불러 `401-1`을 응답합니다. 컨트롤러는 실행되지 않습니다.
+- **[40]** 바뀐 줄입니다(전의 [27] `anyRequest().authenticated()` 자리). 위 어느 규칙에도 맞지 않는 주소, 즉 `/api/`가 아닌 주소(홈 `/`, Swagger UI, h2-console, favicon 등)는 허용합니다.
+  - 전에는 `anyRequest().authenticated()`였지만 바로 위가 `/**`라서 실제로는 한 번도 쓰이지 않던 줄이었습니다. 이제 `/api/` 아래는 [39]가 다 맡으므로 마지막 줄은 "나머지는 허용"으로 바꿉니다.
+  - 여기서 `authenticated()`로 두면 Swagger UI나 h2-console도 로그인해야 열리게 됩니다.
+
+**`ApiV1PostControllerTest.java`**: `t10`(인증 정보 없이 글 작성)
+
+- 왜 뺐나: 커밋 005의 관리자 테스트와 같은 이유입니다. 인증 정보 없는 글쓰기 요청이 이제 시큐리티에서 끝나 컨트롤러에 가지 않으므로, "컨트롤러가 처리했다"는 확인은 `No handler`로 실패합니다.
+
+전 (006):
+
+```java
+239          resultActions
+240                  .andExpect(handler().handlerType(ApiV1PostController.class))
+241                  .andExpect(handler().methodName("write"))
+242                  .andExpect(status().isUnauthorized())
+243                  .andExpect(jsonPath("$.resultCode").value("401-1"))
+244                  .andExpect(jsonPath("$.msg").value("로그인 후 이용해주세요."));
+```
+
+후 (007):
+
+```java
+239          resultActions
+240                  .andExpect(status().isUnauthorized())
+241                  .andExpect(jsonPath("$.resultCode").value("401-1"))
+242                  .andExpect(jsonPath("$.msg").value("로그인 후 이용해주세요."));
+```
+
+- 전의 **[240~241]**을 지웠습니다. 남은 세 줄은 그대로입니다. 클라이언트가 받는 응답(401, `401-1`, 메시지)은 바뀌지 않아야 하기 때문입니다.
+
+**테스트 결과**
+
+- 규칙만 변경: 39개 중 1개 실패(`t10`, 위 참고).
+- 테스트 수정까지: `./gradlew test` 전체 통과 (39개).
+
+**실제 서버에서 확인한 것** (모두 인증 정보 없이, 마지막 두 줄만 `Bearer user1`)
+
+| 요청 | 결과 | 걸린 규칙 |
+|---|---|---|
+| `GET /api/v1/posts`, `GET /api/v1/posts/1` | 200 | [23~29] |
+| `GET /api/v1/posts/1/comments`, `GET …/comments/1` | 200 | [23~29] |
+| `POST /api/v1/posts` | **401-1** | [39] |
+| `PUT /api/v1/posts/1`, `DELETE /api/v1/posts/1` | **401-1** | [39] (GET이 아니라서 [23~29]에 안 맞음) |
+| `POST /api/v1/posts/1/comments` | **401-1** | [39] |
+| `GET /api/v1/members/me` | **401-1** | [39] |
+| `POST /api/v1/members/login` | 200 | [30~33] |
+| `DELETE /api/v1/members/logout` | 200 | [30~33] |
+| `POST /api/v1/members` (입력값을 일부러 틀리게) | 400-1 (입력값 검증 오류) | [34~37]. 컨트롤러까지 갔다는 뜻 |
+| `GET /api/v1/members` | **401-1** | [39] (POST만 허용했으므로) |
+| `GET /api/v1/posts/abc` | **401-1** | [39] (`{id:\d+}`에 안 맞음) |
+| `GET /`, `GET /swagger-ui/index.html` | 200 | [40] |
+| `GET /api/v1/members/me` + `Bearer user1` | 200 | [39] 인증 통과 |
+| `POST /api/v1/posts` + `Bearer user1` | 201 | [39] 인증 통과 |
+
+**결과 화면**: Swagger에서 Authorize 없이 `POST /api/v1/posts` 실행
+
+전 (006): 컨트롤러까지 들어간 뒤 `rq.getActor()`가 막고 `GlobalExceptionHandler`가 응답. `"data": null`이 있음
+
+![007 전](docs/images/007-write-anon-before.png)
+
+후 (007): 시큐리티가 컨트롤러 앞에서 막고 `authenticationEntryPoint`가 응답
+
+![007 후](docs/images/007-write-anon.png)
+
+### 확인 질문과 답
+
+- Q. 새 API `GET /api/v1/posts/popular`(인기 글)를 만들면 로그인 없이 쓸 수 있나요?
+  - A. 아닙니다. `popular`는 숫자가 아니라서 [26] `{id:\d+}`에 맞지 않고 [39]로 가서 로그인이 필요합니다. 공개하려면 허용 목록에 직접 추가해야 합니다. 빠뜨려도 "열리는" 사고가 아니라 "닫히는" 쪽이라 안전합니다.
+- Q. 컨트롤러의 `rq.getActor()`는 이제 필요 없나요?
+  - A. "로그인했는가"를 막는 역할은 시큐리티로 옮겨 왔습니다. 하지만 글 작성자를 정하거나 본인 확인을 할 때 "누구인지"를 알려면 여전히 `rq.getActor()`가 필요합니다. 그 안에서 인증을 또 하는 부분을 걷어 내는 것이 122강입니다.
+- Q. [38]과 [39]의 순서를 바꾸면 어떻게 되나요?
+  - A. `/api/v1/adm/members`가 먼저 `/api/*/**`의 `authenticated()`에 걸려 "로그인만 했으면 통과"가 됩니다. `user1`도 관리자 API를 쓰게 됩니다. 좁은 규칙이 넓은 규칙보다 위에 있어야 합니다.
+- Q. 로그아웃을 왜 로그인 없이 허용하나요?
+  - A. 로그아웃은 쿠키(`apiKey`, `accessToken`)를 지우는 API입니다. `apiKey`가 바뀌었거나 잘못된 쿠키를 가진 사람도 쿠키를 지워야 다시 로그인할 수 있습니다. 로그인을 요구하면 그런 사람은 영원히 로그아웃하지 못합니다.
