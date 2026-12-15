@@ -753,3 +753,201 @@ Authorize 없이, 후 (005): 시큐리티가 막고 `authenticationEntryPoint`�
   - A. `resultCode`와 `msg`가 같아서 테스트와 일반적인 클라이언트 처리에는 문제가 없습니다. practiceSecurity5 커밋 015의 필터 응답과 같은 경우입니다.
 - Q. 틀린 `apiKey`로 관리자용 API를 부르면 왜 `401-1`이 아니라 `401-3`인가요?
   - A. 우리 필터(`CustomAuthenticationFilter`)가 시큐리티의 인가보다 앞에 있기 때문입니다. 필터가 `apiKey`를 확인하다 `401-3`으로 요청을 끝내므로 인가 단계까지 가지 않습니다.
+
+## 커밋 006: 관리자용 컨트롤러에서 손으로 하던 인가 코드를 지운다 (119강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/domain/member/member/controller/ApiV1AdmMemberController.java` | `getItems`, `getItem`의 관리자 확인 4줄씩 삭제. 더는 쓰지 않는 `Rq` 필드와 import 2줄 삭제 |
+| `src/main/java/com/back/domain/post/post/controller/ApiV1AdmPostController.java` | `count`의 관리자 확인 4줄 삭제. `Rq` 필드와 import 3줄 삭제 |
+
+- 참고 코드의 119강 네 번째 커밋(119-4)입니다. 참고 코드와 같습니다.
+
+### 왜 바꾸나
+
+- 커밋 005부터 `/api/*/adm/**`는 시큐리티가 `ROLE_ADMIN`이 아니면 컨트롤러에 들어오기 **전에** 막습니다.
+- 그래서 관리자용 액션 메서드 안에 들어온 요청은 **항상 관리자**입니다. 메서드 첫머리의 `if (!actor.isAdmin()) throw …`는 이제 한 번도 참이 될 수 없는 검사입니다.
+- 쓸모없는 검사를 남겨 두면 두 가지가 나쁩니다.
+  - 읽는 사람이 "인가는 여기서 하는구나"라고 오해합니다. 실제로 막는 곳은 `SecurityConfig`입니다.
+  - 요청마다 `rq.getActor()`가 실행됩니다. 토큰이 무효인 경우 등에는 필터가 이미 한 인증을 한 번 더 하고, DB 조회나 토큰 재발급까지 다시 할 수 있습니다(practiceSecurity5 커밋 015에서 본 쿠키 2번 문제).
+- 이 정리로 액션 메서드에는 **그 기능이 하는 일**만 남습니다. 관리자인지 확인하는 일은 `SecurityConfig` 한 줄이 전부 맡습니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 006 커밋 시점의 파일 기준입니다.
+
+**`ApiV1AdmMemberController.java`**: import
+
+- 왜 빠졌나: 아래에서 관리자 확인 코드를 지우면 `ServiceException`(예외 던지기)과 `Rq`(현재 사용자 꺼내기)를 쓰는 곳이 하나도 남지 않습니다. 쓰지 않는 import는 지웁니다.
+
+전 (005):
+
+```java
+ 3  import com.back.domain.member.member.dto.MemberWithUsernameDto;
+ 4  import com.back.domain.member.member.entity.Member;
+ 5  import com.back.domain.member.member.service.MemberService;
+ 6  import com.back.global.exception.ServiceException;
+ 7  import com.back.global.rq.Rq;
+ 8  import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+```
+
+후 (006):
+
+```java
+ 3  import com.back.domain.member.member.dto.MemberWithUsernameDto;
+ 4  import com.back.domain.member.member.entity.Member;
+ 5  import com.back.domain.member.member.service.MemberService;
+ 6  import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+```
+
+- 전의 **[6]** `ServiceException`, **[7]** `Rq`를 지웠습니다.
+- **[4]** `Member` import는 남깁니다. 관리자 확인에서 `Member actor`로 쓰던 것과 별개로, `getItems`의 `List<Member> members`, `getItem`의 `Member member`가 여전히 쓰기 때문입니다.
+
+**`ApiV1AdmMemberController.java`**: 필드
+
+- 왜 빠졌나: `rq`는 `rq.getActor()` 한 가지 용도로만 주입받았습니다. 그 호출이 모두 사라지므로 필드도 필요 없습니다. 남겨 두면 쓰지 않는 의존성을 스프링이 계속 주입합니다.
+
+전 (005):
+
+```java
+24  public class ApiV1AdmMemberController {
+25      private final MemberService memberService;
+26      private final Rq rq;
+```
+
+후 (006):
+
+```java
+22  public class ApiV1AdmMemberController {
+23      private final MemberService memberService;
+```
+
+- 전의 **[26]**을 지웠습니다. `@RequiredArgsConstructor`가 `final` 필드로 생성자를 만들기 때문에, 필드를 지우면 생성자 인자도 자동으로 하나 줄어듭니다. 따로 고칠 코드는 없습니다.
+
+**`ApiV1AdmMemberController.java`**: `getItems`, `getItem`
+
+- 왜 빠졌나: 위 "왜 바꾸나" 그대로입니다. 이 자리까지 온 요청은 이미 시큐리티가 관리자임을 확인했습니다.
+
+전 (005):
+
+```java
+28      @GetMapping
+29      @Transactional(readOnly = true)
+30      public List<MemberWithUsernameDto> getItems() {
+31          Member actor = rq.getActor();
+32
+33          if (!actor.isAdmin())
+34              throw new ServiceException("403-1", "권한이 없습니다.");
+35
+36          List<Member> members = memberService.findAll();
+...
+43      @GetMapping("/{id}")
+44      @Transactional(readOnly = true)
+45      public MemberWithUsernameDto getItem(@PathVariable int id) {
+46          Member actor = rq.getActor();
+47
+48          if (!actor.isAdmin())
+49              throw new ServiceException("403-1", "권한이 없습니다.");
+50
+51          Member member = memberService.findById(id).get();
+```
+
+후 (006):
+
+```java
+25      @GetMapping
+26      @Transactional(readOnly = true)
+27      public List<MemberWithUsernameDto> getItems() {
+28          List<Member> members = memberService.findAll();
+...
+35      @GetMapping("/{id}")
+36      @Transactional(readOnly = true)
+37      public MemberWithUsernameDto getItem(@PathVariable int id) {
+38          Member member = memberService.findById(id).get();
+```
+
+- 전의 **[31~35]**, **[46~50]**을 지웠습니다. 각각 "현재 사용자 꺼내기 → 관리자가 아니면 403-1 → 빈 줄"입니다.
+  - 그 역할은 이제 `SecurityConfig`의 `.requestMatchers("/api/*/adm/**").hasRole("ADMIN")`(커밋 005)이 하고, 403-1 응답은 `accessDeniedHandler`가 씁니다.
+  - 응답 코드·메시지가 같게 맞춰져 있어서(`403-1 권한이 없습니다.`) 클라이언트가 받는 응답은 달라지지 않습니다.
+- **[28]**, **[38]** 그대로입니다. 메서드 첫 줄이 바로 그 기능의 본래 일(회원 목록 조회, 회원 하나 조회)이 됩니다.
+
+**`ApiV1AdmPostController.java`**: import
+
+- 왜 빠졌나: `Member`는 관리자 확인의 `Member actor`에서만 썼고, `ServiceException`과 `Rq`도 그 코드에서만 썼습니다. 회원 컨트롤러와 달리 이 컨트롤러는 다른 곳에서 `Member`를 쓰지 않으므로 세 개 모두 지웁니다.
+
+전 (005):
+
+```java
+ 1  package com.back.domain.post.post.controller;
+ 2
+ 3  import com.back.domain.member.member.entity.Member;
+ 4  import com.back.domain.post.post.service.PostService;
+ 5  import com.back.global.exception.ServiceException;
+ 6  import com.back.global.rq.Rq;
+ 7  import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+```
+
+후 (006):
+
+```java
+ 1  package com.back.domain.post.post.controller;
+ 2
+ 3  import com.back.domain.post.post.service.PostService;
+ 4  import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+```
+
+- 전의 **[3]** `Member`, **[5]** `ServiceException`, **[6]** `Rq`를 지웠습니다.
+
+**`ApiV1AdmPostController.java`**: 필드와 `count`
+
+- 왜 빠졌나: 회원 컨트롤러와 같은 이유입니다.
+
+전 (005):
+
+```java
+20  public class ApiV1AdmPostController {
+21      private final PostService postService;
+22      private final Rq rq;
+...
+29      @GetMapping("/count")
+30      @Transactional(readOnly = true)
+31      public AdmPostCountResBody count() {
+32          Member actor = rq.getActor();
+33
+34          if (!actor.isAdmin())
+35              throw new ServiceException("403-1", "권한이 없습니다.");
+36
+37          return new AdmPostCountResBody(
+```
+
+후 (006):
+
+```java
+17  public class ApiV1AdmPostController {
+18      private final PostService postService;
+...
+25      @GetMapping("/count")
+26      @Transactional(readOnly = true)
+27      public AdmPostCountResBody count() {
+28          return new AdmPostCountResBody(
+```
+
+- 전의 **[22]** `Rq` 필드를 지웠습니다.
+- 전의 **[32~36]** 관리자 확인과 빈 줄을 지웠습니다. `count()`는 이제 글 수를 세어 돌려주는 한 문장만 남습니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (39개, 개수 그대로). 권한 없는 요청은 커밋 005부터 시큐리티가 막고 있었으므로, 지운 코드는 테스트에서도 이미 실행되지 않던 코드입니다.
+
+**결과 화면**: API 응답이 바뀌지 않아 diff를 캡처했습니다.
+
+![006 diff](docs/images/006-diff.png)
+
+### 확인 질문과 답
+
+- Q. 커밋 005 없이 이 커밋만 적용하면 어떻게 되나요?
+  - A. 관리자용 API가 누구에게나 열립니다. `SecurityConfig`가 `/**`를 `permitAll()`하고 있으니 `user1`도 회원 목록을 받게 됩니다. 그래서 반드시 "시큐리티에서 막기"(005)가 먼저, "컨트롤러에서 지우기"(006)가 나중입니다.
+- Q. 그럼 일반 API의 `rq.getActor()`(글쓰기 등)도 지워도 되나요?
+  - A. 아직 안 됩니다. 일반 API는 `SecurityConfig`에서 `permitAll()`이라 로그인 안 한 요청도 컨트롤러까지 옵니다. 그 요청을 `401-1`로 막는 것이 지금은 `rq.getActor()`입니다. 이것을 시큐리티로 옮기는 것이 다음 120강입니다.
+- Q. 관리자 판단 기준(`isAdmin()`)은 이제 어디에 남아 있나요?
+  - A. `CustomAuthenticationFilter`가 권한을 만들 때(커밋 004) 한 번 씁니다. 컨트롤러는 더 이상 관리자 판단을 직접 하지 않습니다.
