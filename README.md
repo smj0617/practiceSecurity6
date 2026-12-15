@@ -342,3 +342,113 @@ UserDetails user = new SecurityUser(
   - A. 이 필터에서는 `getPassword()`, `getAuthorities()`만 쓰는데 둘 다 `UserDetails`에 있습니다. 필요한 만큼만 아는 타입으로 받은 것입니다. 나중에 `id`를 꺼낼 때는 `SecurityContext`에서 꺼낸 principal을 `SecurityUser`로 바꿔(캐스팅) 씁니다.
 - Q. 로그인(`POST /api/v1/members/login`)은 인증인가요?
   - A. 시큐리티 용어로는 아닙니다. 로그인은 `username`·`password`를 주고 인증 정보(`apiKey`, `accessToken`)를 받는 일이고, 인증은 그 뒤 모든 요청에서 필터가 그 정보를 확인하는 일입니다.
+
+## 커밋 004: 시큐리티가 인가할 수 있도록 요청자가 관리자인지 알려 준다 (118강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/security/CustomAuthenticationFilter.java` | 관리자면 `ROLE_ADMIN` 권한 하나, 아니면 빈 권한 목록을 만들어 `SecurityUser`에 넘김. import 3줄 |
+
+### 왜 바꾸나 (118강)
+
+- 커밋 002~003에서 `SecurityContext`에 "누구인지"(`id`, `username`, `name`)는 넣었지만, 권한 목록은 늘 빈 목록(`List.of()`)이었습니다.
+- 다음 커밋(119강)에서 "`/api/*/adm/**`는 관리자만"이라는 인가를 시큐리티에 맡깁니다. 시큐리티는 이 판단을 `Member.isAdmin()`이 아니라 **`SecurityContext`에 들어 있는 권한 목록**만 보고 합니다. 시큐리티는 `Member`를 모르기 때문입니다(114강).
+- 그래서 우리가 아는 사실("이 회원은 관리자다")을 시큐리티가 아는 말(`ROLE_ADMIN` 권한)로 바꿔서 넣어 줍니다. 이 커밋이 없으면 119강에서 관리자도 관리자용 API에 들어가지 못합니다.
+- 지금은 `SecurityConfig`가 모든 요청을 `permitAll()`하고 있어서 이 권한을 보는 곳이 아직 없습니다. 그래서 동작은 바뀌지 않습니다.
+
+**권한과 역할(Role)**
+
+- 시큐리티에서 권한은 문자열 하나입니다(`GrantedAuthority`). 그중 `ROLE_`로 시작하는 권한을 **역할**이라고 부릅니다.
+- 119강에서 쓸 `hasRole("ADMIN")`은 앞에 `ROLE_`을 붙여 `ROLE_ADMIN` 권한이 있는지 봅니다. 그래서 여기서는 반드시 `ROLE_` 접두사를 붙여 넣어야 합니다. `"ADMIN"`만 넣으면 `hasRole("ADMIN")`이 일치하지 않습니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 004 커밋 시점의 파일 기준입니다.
+
+**`CustomAuthenticationFilter.java`**: import
+
+- 왜 추가했나: 아래 [123~124]에서 권한 목록을 직접 만들면서 처음 쓰는 타입 세 개입니다.
+
+전 (003):
+
+```java
+14  import org.springframework.security.core.Authentication;
+15  import org.springframework.security.core.context.SecurityContextHolder;
+...
+20  import java.io.IOException;
+21  import java.util.List;
+```
+
+후 (004):
+
+```java
+14  import org.springframework.security.core.Authentication;
+15  import org.springframework.security.core.GrantedAuthority;
+16  import org.springframework.security.core.authority.SimpleGrantedAuthority;
+17  import org.springframework.security.core.context.SecurityContextHolder;
+...
+22  import java.io.IOException;
+23  import java.util.Collection;
+24  import java.util.List;
+```
+
+- **[15]** `GrantedAuthority`: "권한 하나"를 나타내는 인터페이스입니다. [123]에서 권한 목록 변수의 타입에 씁니다.
+- **[16]** `SimpleGrantedAuthority`: `GrantedAuthority`의 가장 단순한 구현체로, 권한 이름 문자열 하나만 담습니다. [124]에서 `ROLE_ADMIN` 권한을 실제로 만들 때 씁니다. 인터페이스(`GrantedAuthority`)는 `new`로 만들 수 없어서 구현체가 따로 필요합니다.
+- **[23]** `Collection`: [123] 변수의 타입입니다. `List`가 아닌 이유는 `SecurityUser` 생성자(커밋 003)와 부모 `User`가 받는 타입이 `Collection<? extends GrantedAuthority>`이기 때문에 그대로 맞춘 것입니다.
+- import가 3줄 늘어서 아래 줄 번호가 3씩 밀립니다.
+
+**`CustomAuthenticationFilter.java`**: 권한 목록 만들기
+
+- 왜 바꿨나: 전에는 권한 자리에 빈 목록을 바로 넣었습니다. 이제 회원이 관리자인지에 따라 내용이 달라지므로, 먼저 변수로 계산한 뒤 넘깁니다.
+
+전 (003):
+
+```java
+120          UserDetails user = new SecurityUser(
+121                  member.getId(),
+122                  member.getUsername(),
+123                  member.getName(),
+124                  List.of()
+125          );
+```
+
+후 (004):
+
+```java
+123          Collection<? extends GrantedAuthority> authorities = member.isAdmin() ?
+124                  List.of(new SimpleGrantedAuthority("ROLE_ADMIN")) : List.of();
+125
+126          UserDetails user = new SecurityUser(
+127                  member.getId(),
+128                  member.getUsername(),
+129                  member.getName(),
+130                  authorities
+131          );
+```
+
+- **[123]** 추가된 줄입니다. 권한 목록을 담을 변수를 만들고, `member.isAdmin()`으로 관리자인지 판단합니다.
+  - `isAdmin()`은 기존 `Member`의 메서드입니다(`username`이 `system` 또는 `admin`이면 관리자, practiceSecurity5 커밋 008). 관리자 판단 기준을 필터에 다시 적지 않고 `Member`의 것을 그대로 써서, 기준이 바뀌어도 한 곳만 고치면 되게 합니다.
+  - 토큰으로 인증한 경우 `member`는 `id`, `username`, `name`만 채운 객체인데, `isAdmin()`은 `username`만 보므로 DB 조회 없이도 정확히 판단됩니다.
+- **[124]** 추가된 줄입니다. 관리자면 `ROLE_ADMIN` 권한 하나가 든 목록, 아니면 빈 목록입니다(`조건 ? 참일 때 : 거짓일 때`).
+  - 관리자가 아닌 회원에게 `ROLE_USER` 같은 권한을 따로 주지 않은 이유: 지금 필요한 구분은 "관리자인가 아닌가" 하나뿐이고, "로그인했는가"는 권한이 아니라 `SecurityContext`에 인증 정보가 있는지로 시큐리티가 판단합니다(120강의 `authenticated()`).
+- **[125]** 빈 줄입니다.
+- **[126~129]** 그대로입니다(위치만 6줄 밀림).
+- **[130]** 바뀐 줄입니다. 전의 `List.of()`(항상 빈 목록) 대신 [123]에서 계산한 `authorities`를 넘깁니다. 이 값이 `SecurityUser` → `user.getAuthorities()` → `Authentication`으로 이어져 `SecurityContext`까지 들어갑니다.
+- **[131]** 그대로입니다.
+
+**테스트 결과**: `./gradlew test` 전체 통과 (39개, 개수 그대로). 권한을 보는 인가 규칙이 아직 없으므로 동작은 바뀌지 않습니다.
+
+**결과 화면**: API 응답이 바뀌지 않아 diff를 캡처했습니다.
+
+![004 diff](docs/images/004-diff.png)
+
+### 확인 질문과 답
+
+- Q. `"ROLE_ADMIN"` 대신 `"ADMIN"`으로 넣으면 어떻게 되나요?
+  - A. 119강의 `hasRole("ADMIN")`은 내부에서 `ROLE_`을 붙여 `ROLE_ADMIN`을 찾으므로 일치하지 않아, 관리자도 403을 받게 됩니다. `"ADMIN"`으로 넣고 싶다면 규칙 쪽을 `hasAuthority("ADMIN")`으로 써야 합니다.
+- Q. 이 권한 목록은 어디에 저장되나요? 다음 요청에도 남나요?
+  - A. 이번 요청의 `SecurityContext`에만 있고 요청이 끝나면 사라집니다. 다음 요청이 오면 필터가 다시 인증하고 `isAdmin()`으로 다시 계산합니다.
+- Q. 관리자 판단이 `username`이 `admin`인지로 되어 있는데, 토큰을 조작해서 `username`을 `admin`으로 바꾸면 관리자가 되나요?
+  - A. 안 됩니다. 토큰 내용을 바꾸면 서명이 맞지 않아 `payload()`가 `null`이 되고(practiceSecurity5 76강 메모), `apiKey`로 인증하게 됩니다. 그러면 `member`는 DB에서 찾은 진짜 회원입니다.
