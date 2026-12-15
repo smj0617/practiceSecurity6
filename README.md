@@ -452,3 +452,304 @@ UserDetails user = new SecurityUser(
   - A. 이번 요청의 `SecurityContext`에만 있고 요청이 끝나면 사라집니다. 다음 요청이 오면 필터가 다시 인증하고 `isAdmin()`으로 다시 계산합니다.
 - Q. 관리자 판단이 `username`이 `admin`인지로 되어 있는데, 토큰을 조작해서 `username`을 `admin`으로 바꾸면 관리자가 되나요?
   - A. 안 됩니다. 토큰 내용을 바꾸면 서명이 맞지 않아 `payload()`가 `null`이 되고(practiceSecurity5 76강 메모), `apiKey`로 인증하게 됩니다. 그러면 `member`는 DB에서 찾은 진짜 회원입니다.
+
+## 커밋 005: 관리자용 API의 인가를 시큐리티에 맡기고, 인증·인가 실패 응답을 우리 형식으로 맞춘다 (119강)
+
+**변경 파일**
+
+| 파일 | 무엇이 바뀌었나 |
+|---|---|
+| `src/main/java/com/back/global/security/SecurityConfig.java` | `/api/*/adm/**`는 `ROLE_ADMIN`만 허용하는 규칙 1줄. 시큐리티가 인증·인가에 실패했을 때의 응답(401, 403)을 우리 JSON 형식으로 쓰는 `exceptionHandling` 33줄 |
+| `src/test/java/com/back/domain/member/member/controller/ApiV1AdmMemberControllerTest.java` | `t3`, `t4`(권한 없음)에서 "컨트롤러가 처리했는지" 확인 2줄씩 제거 |
+| `src/test/java/com/back/domain/post/post/controller/ApiV1AdmPostControllerTest.java` | `t2`(권한 없음)에서 같은 확인 2줄 제거 |
+
+- 119강은 참고 코드에서 커밋 네 개입니다. 앞의 세 개(규칙 추가 → 테스트 수정 → 실패 응답 형식 맞추기)는 따로 떼면 테스트가 깨진 상태가 되므로 이 커밋 하나로 합쳤습니다. 네 번째(컨트롤러의 수동 인가 코드 제거)는 다음 커밋 006입니다.
+- 참고 코드와 다른 점: 참고 코드는 회원 테스트만 고쳤지만, 이 저장소에는 글 통계 API의 권한 테스트(`ApiV1AdmPostControllerTest.t2`)도 있어서 같이 고쳤습니다.
+
+### 왜 바꾸나
+
+- 지금까지 관리자용 API는 액션 메서드마다 같은 네 줄(`rq.getActor()` → `isAdmin()`이 아니면 `403-1` 예외)을 **손으로** 넣어 막았습니다(practiceSecurity5 커밋 008). 관리자용 API를 새로 만들 때 이 네 줄을 빠뜨리면 그 API는 누구나 쓸 수 있게 됩니다.
+- 시큐리티에 "이 주소 모양은 관리자만"이라고 **한 줄로 선언**해 두면, 그 모양의 주소는 앞으로 만들 것까지 전부 자동으로 막힙니다. 이것이 선언적 인가입니다.
+- 커밋 002~004가 이 한 줄을 위한 준비였습니다. 필터가 "누구인지"와 "관리자인지(`ROLE_ADMIN`)"를 `SecurityContext`에 넣어 두었기 때문에, 시큐리티가 이제 그것을 보고 판단할 수 있습니다.
+- 그런데 시큐리티가 막을 때 내보내는 기본 응답은 **본문이 비어 있는** 403입니다. 우리 API는 실패해도 `resultCode`, `msg`가 있는 JSON을 주기로 했으므로, 시큐리티의 실패 응답도 같은 형식으로 바꿔 줍니다.
+
+**`authorizeHttpRequests`는 위에서부터 처음 맞는 규칙 하나만 적용한다**
+
+```java
+.requestMatchers("/api/*/adm/**").hasRole("ADMIN") // 이 줄과 아래 줄의 순서가 바뀌면 이야기가 완전히 달라진다
+.requestMatchers("/**").permitAll()
+```
+
+- 요청 주소를 위 규칙부터 차례로 대 보고, **처음 맞는 규칙**에서 판단을 끝냅니다. 아래 규칙은 보지 않습니다.
+- `/**`는 모든 주소에 맞습니다. 그래서 `/**` 줄이 위에 있으면 관리자용 주소도 거기서 `permitAll()`로 끝나 버리고, 관리자 규칙은 한 번도 쓰이지 않습니다. 좁은 규칙을 위에, 넓은 규칙을 아래에 둡니다.
+
+**`*`와 `**`**
+
+| 기호 | 뜻 | `/api/*/adm/**`에서 |
+|---|---|---|
+| `*` | 한 칸만 아무거나 | `v1`, `v2`처럼 버전 자리 한 칸 |
+| `**` | 여러 칸 아무거나(0칸 포함) | `/members`, `/members/1`, `/posts/count` 등 뒤쪽 전부 |
+
+- 맞는 주소: `/api/v1/adm/members`, `/api/v2/adm/posts/1`
+- 안 맞는 주소: `/api/adm/members`(가운데 한 칸이 없음), `/api/v1/posts`(`adm`이 없음)
+
+**인증 실패(401)와 인가 실패(403)**
+
+| 상황 | 시큐리티가 부르는 것 | 우리 응답 |
+|---|---|---|
+| 인증 정보 없이(익명으로) 권한이 필요한 주소 요청 | `authenticationEntryPoint` | 401, `401-1 로그인 후 이용해주세요.` |
+| 인증은 됐는데 권한이 모자람 | `accessDeniedHandler` | 403, `403-1 권한이 없습니다.` |
+
+- 401은 "누구인지 모르겠다", 403은 "누구인지는 알지만 안 된다"입니다. 익명 사용자는 로그인하면 될 수도 있으므로 403이 아니라 401을 줍니다.
+
+### 규칙 한 줄만 넣었을 때: 테스트 3개 실패
+
+```
+ApiV1AdmMemberControllerTest > 다건조회, without permission FAILED
+    java.lang.AssertionError: No handler
+ApiV1AdmMemberControllerTest > 단건조회, without permission FAILED
+    java.lang.AssertionError: No handler
+ApiV1AdmPostControllerTest > count, without permission FAILED
+    java.lang.AssertionError: No handler
+39 tests completed, 3 failed
+```
+
+- 세 테스트 모두 `user1`(일반 회원)으로 관리자용 API를 부르고 403-1을 기대합니다.
+- 실패 이유 1, `No handler`: 테스트는 "`ApiV1AdmMemberController.getItems`가 처리했다"를 확인하는데, 이제 시큐리티가 컨트롤러 **앞에서** 막으므로 처리한 컨트롤러가 없습니다. → 테스트에서 그 확인 2줄을 지웁니다.
+- 실패 이유 2: 이때 응답은 상태 403, 오류 메시지 `Forbidden`, 본문은 비어 있었습니다. 확인 2줄을 지워도 다음 줄 `jsonPath("$.resultCode")`에서 실패합니다. → `exceptionHandling`으로 본문을 채웁니다.
+
+### 코드 상세 설명
+
+> 줄 번호는 005 커밋 시점의 파일 기준입니다.
+
+**`SecurityConfig.java`**: 관리자 규칙
+
+- 왜 추가했나: 관리자용 주소 전체를 한 줄로 막기 위해서입니다. 이 줄이 없으면 관리자 인가는 계속 컨트롤러의 수동 코드에만 의존합니다.
+
+전 (004):
+
+```java
+22                                  .requestMatchers("/favicon.ico").permitAll()
+23                                  .requestMatchers("/h2-console/**").permitAll()
+24                                  .requestMatchers("/**").permitAll()
+25                                  .anyRequest().authenticated()
+```
+
+후 (005):
+
+```java
+22                                  .requestMatchers("/favicon.ico").permitAll()
+23                                  .requestMatchers("/h2-console/**").permitAll()
+24                                  .requestMatchers("/api/*/adm/**").hasRole("ADMIN")
+25                                  .requestMatchers("/**").permitAll()
+26                                  .anyRequest().authenticated()
+```
+
+- **[24]** 추가된 줄입니다. `/api/(한 칸)/adm/(나머지 전부)` 모양의 주소는 `ROLE_ADMIN` 권한이 있어야 합니다.
+  - `hasRole("ADMIN")`은 앞에 `ROLE_`을 붙여 `ROLE_ADMIN`을 찾습니다. 커밋 004에서 필터가 관리자에게 넣어 준 바로 그 권한입니다.
+  - `v1` 자리를 `*`로 둔 이유: 나중에 `/api/v2/adm/…`이 생겨도 이 규칙이 그대로 막아 주게 하려는 것입니다.
+  - 위치가 [25] `/**` **위**인 이유: 처음 맞는 규칙만 적용되기 때문입니다. 아래에 두면 `/**`의 `permitAll()`이 먼저 걸려 아무 효과가 없습니다.
+- **[25~26]** 그대로입니다(1줄 밀림). 관리자용이 아닌 주소는 여전히 전부 허용입니다. 로그인 확인은 아직 컨트롤러의 `rq.getActor()`가 합니다(120강에서 시큐리티로 옮김).
+
+**`SecurityConfig.java`**: 실패 응답 형식
+
+- 왜 추가했나: 시큐리티의 기본 실패 응답은 본문이 없습니다. 클라이언트는 실패 이유를 `resultCode`, `msg`로 읽도록 만들어져 있으므로, 시큐리티가 막은 경우에도 같은 형식을 받아야 합니다.
+- 왜 `GlobalExceptionHandler`에 넣지 않았나: 시큐리티의 인가는 필터 단계에서 일어나서 컨트롤러 예외를 처리하는 `@RestControllerAdvice`까지 오지 않습니다(practiceSecurity5 112강과 같은 이유). 시큐리티가 실패했을 때 부를 곳을 시큐리티 설정에 직접 등록해야 합니다.
+
+전 (004):
+
+```java
+33                  .csrf(AbstractHttpConfigurer::disable)
+34                  .addFilterBefore(customAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
+35
+36          return http.build();
+```
+
+후 (005):
+
+```java
+34                  .csrf(AbstractHttpConfigurer::disable)
+35                  .addFilterBefore(customAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+36                  .exceptionHandling(
+37                          exceptionHandling -> exceptionHandling
+38                                  .authenticationEntryPoint(
+39                                          (request, response, authException) -> {
+40                                              response.setContentType("application/json;charset=UTF-8");
+41
+42                                              response.setStatus(401);
+43                                              response.getWriter().write(
+44                                                      """
+45                                                              {
+46                                                                   "resultCode": "401-1",
+47                                                                   "msg": "로그인 후 이용해주세요."
+48                                                              }
+49                                                              """
+50                                              );
+51                                          }
+52                                  )
+53                                  .accessDeniedHandler(
+54                                          (request, response, accessDeniedException) -> {
+55                                              response.setContentType("application/json;charset=UTF-8");
+56
+57                                              response.setStatus(403);
+58                                              response.getWriter().write(
+59                                                      """
+60                                                              {
+61                                                                   "resultCode": "403-1",
+62                                                                   "msg": "권한이 없습니다."
+63                                                              }
+64                                                              """
+65                                              );
+66                                          }
+67                                  )
+68                  );
+69
+70          return http.build();
+```
+
+- **[35]** 바뀐 줄입니다. 끝의 `;`가 빠졌습니다. 설정이 여기서 끝나지 않고 [36]의 `.exceptionHandling(…)`으로 이어지기 때문입니다. `;`는 [68]로 옮겨 갔습니다.
+- **[36~37]** 시큐리티가 인증·인가에 실패했을 때 어떻게 할지 정하는 설정을 엽니다.
+- **[38]** `authenticationEntryPoint`: **인증 정보가 없는(익명) 요청**이 권한이 필요한 주소에 왔을 때 부를 코드를 등록합니다. 등록하지 않으면 시큐리티가 기본 동작(본문 없는 403)을 합니다.
+- **[39]** 람다입니다. 요청, 응답, 그리고 왜 실패했는지를 담은 예외를 받습니다. 예외는 쓰지 않습니다. 메시지를 우리 말로 고정하기 때문입니다.
+- **[40]** 응답이 JSON이고 UTF-8임을 알립니다. `charset=UTF-8`을 붙인 이유는 practiceSecurity5 커밋 015에서 확인한 것과 같습니다. 붙이지 않으면 실제 서버에서 한글이 `?`로 깨집니다. `getWriter()`보다 **먼저** 불러야 적용됩니다.
+- **[41]** 빈 줄입니다.
+- **[42]** 상태 코드 401입니다. "누구인지 모르겠다"는 뜻입니다.
+- **[43~50]** 본문을 직접 씁니다. 컨트롤러 밖이라 객체를 JSON으로 바꿔 주는 스프링 MVC의 도움이 없어서 문자열(텍스트 블록 `"""`)로 씁니다.
+  - 코드와 메시지를 `401-1 로그인 후 이용해주세요.`로 한 이유: 컨트롤러의 `rq.getActor()`가 로그인 안 한 요청에 주던 것과 **똑같이** 맞춘 것입니다. 누가 막았든 클라이언트가 받는 응답이 같아야 합니다.
+- **[51~52]** 람다와 `authenticationEntryPoint`를 닫습니다.
+- **[53]** `accessDeniedHandler`: **인증은 됐는데 권한이 모자란 요청**일 때 부를 코드를 등록합니다. `user1`이 관리자용 API를 부르는 경우가 여기입니다.
+- **[54]** 람다입니다. 세 번째 인자가 `AccessDeniedException`(접근 거부)인 점만 다릅니다.
+- **[55]** [40]과 같은 이유입니다.
+- **[56]** 빈 줄입니다.
+- **[57]** 상태 코드 403입니다. "누구인지는 알지만 안 된다"는 뜻입니다.
+- **[58~65]** 본문입니다. `403-1 권한이 없습니다.`는 컨트롤러의 수동 인가 코드가 던지던 것과 같은 코드·메시지입니다. 그래서 테스트의 `jsonPath` 기대값을 고칠 필요가 없습니다.
+- **[66~67]** 람다와 `accessDeniedHandler`를 닫습니다.
+- **[68]** `exceptionHandling`을 닫고 `http` 설정 문장을 끝냅니다(`;`).
+- **[69~70]** 그대로입니다(34줄 밀림).
+
+**`ApiV1AdmMemberControllerTest.java`**: `t3`(다건조회, 권한 없음), `t4`(단건조회, 권한 없음)
+
+- 왜 뺐나: 이 두 줄은 "요청이 컨트롤러의 그 메서드까지 갔다"를 확인합니다. 이제 권한 없는 요청은 시큐리티에서 끝나 컨트롤러에 가지 않으므로, 남겨 두면 `No handler`로 실패합니다. 컨트롤러에 가지 않는 것이 이번 커밋이 의도한 동작입니다.
+
+전 (004), `t3`:
+
+```java
+77          resultActions
+78                  .andExpect(handler().handlerType(ApiV1AdmMemberController.class))
+79                  .andExpect(handler().methodName("getItems"))
+80                  .andExpect(status().isForbidden())
+81                  .andExpect(jsonPath("$.resultCode").value("403-1"))
+82                  .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+```
+
+후 (005), `t3`:
+
+```java
+77          resultActions
+78                  .andExpect(status().isForbidden())
+79                  .andExpect(jsonPath("$.resultCode").value("403-1"))
+80                  .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+```
+
+전 (004), `t4`:
+
+```java
+128          resultActions
+129                  .andExpect(handler().handlerType(ApiV1AdmMemberController.class))
+130                  .andExpect(handler().methodName("getItem"))
+131                  .andExpect(status().isForbidden())
+132                  .andExpect(jsonPath("$.resultCode").value("403-1"))
+133                  .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+```
+
+후 (005), `t4`:
+
+```java
+126          resultActions
+127                  .andExpect(status().isForbidden())
+128                  .andExpect(jsonPath("$.resultCode").value("403-1"))
+129                  .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+```
+
+- 전의 **[78~79]**, **[129~130]**을 지웠습니다. `t4`는 위에서 2줄이 먼저 빠져서 시작 줄이 128 → 126으로 당겨졌습니다.
+- 남은 세 줄(상태 403, `resultCode`, `msg`)은 그대로입니다. 클라이언트가 받는 응답은 달라지면 안 되기 때문에 이 확인은 남깁니다. 이 세 줄이 통과하는 것이 [53~67]을 추가한 효과입니다.
+- 관리자로 부르는 `t1`, `t2`의 `handler()` 확인은 그대로 둡니다. 관리자 요청은 시큐리티를 통과해 컨트롤러까지 가기 때문입니다. 그래서 `ApiV1AdmMemberController` import도 계속 쓰입니다.
+
+**`ApiV1AdmPostControllerTest.java`**: `t2`(count, 권한 없음)
+
+- 왜 뺐나: 위와 같은 이유입니다. `/api/v1/adm/posts/count`도 `/api/*/adm/**`에 맞으므로 시큐리티가 먼저 막습니다.
+
+전 (004):
+
+```java
+67          resultActions
+68                  .andExpect(handler().handlerType(ApiV1AdmPostController.class))
+69                  .andExpect(handler().methodName("count"))
+70                  .andExpect(status().isForbidden())
+71                  .andExpect(jsonPath("$.resultCode").value("403-1"))
+72                  .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+```
+
+후 (005):
+
+```java
+67          resultActions
+68                  .andExpect(status().isForbidden())
+69                  .andExpect(jsonPath("$.resultCode").value("403-1"))
+70                  .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+```
+
+- 전의 **[68~69]**를 지웠습니다. 남은 세 줄은 그대로입니다.
+
+**테스트 결과**
+
+- 규칙 한 줄만 적용: 39개 중 3개 실패(위 참고).
+- 전부 적용: `./gradlew test` 전체 통과 (39개).
+
+**실제 서버에서 확인한 것**
+
+| 요청 | 결과 |
+|---|---|
+| `GET /api/v1/adm/members` (인증 정보 없음) | 401, `401-1 로그인 후 이용해주세요.` (`authenticationEntryPoint`) |
+| `GET /api/v1/adm/members` + `Bearer user1` | 403, `403-1 권한이 없습니다.` (`accessDeniedHandler`) |
+| `GET /api/v1/adm/members` + `Bearer admin` | 200, 회원 목록 |
+| `GET /api/v1/adm/members` + `Bearer wrong-api-key` | 401, `401-3 API 키가 유효하지 않습니다.` (시큐리티 인가보다 앞의 우리 필터가 막음) |
+| `GET /api/v1/adm/posts/count`, `GET /api/v1/adm/members/1` + `Bearer user1` | 403, `403-1` |
+| `GET /api/v1/posts` (인증 정보 없음) | 200. 관리자용 주소가 아니므로 `/**` 규칙으로 허용 |
+| `GET /api/v2/adm/nothing` + `Bearer user1` | **403**. 컨트롤러가 없는 주소인데도 주소 모양만으로 막힘 |
+| `GET /api/v2/adm/nothing` + `Bearer admin` | 404. 인가는 통과했고 실제로 없는 주소라서 |
+
+- 아래 두 줄이 선언적 인가의 효과입니다. 아직 만들지 않은 관리자용 주소도 이미 보호되고 있습니다.
+
+**결과 화면**: Swagger에서 `GET /api/v1/adm/members` 실행
+
+`user1`로 Authorize, 전 (004): 컨트롤러의 수동 코드가 막고 `GlobalExceptionHandler`가 응답. `"data": null`이 있음
+
+![005 user1 전](docs/images/005-adm-user1-before.png)
+
+`user1`로 Authorize, 후 (005): 시큐리티가 막고 `accessDeniedHandler`가 응답. `resultCode`, `msg`만 있음
+
+![005 user1 후](docs/images/005-adm-user1.png)
+
+Authorize 없이, 전 (004): 컨트롤러의 `rq.getActor()`가 막음
+
+![005 익명 전](docs/images/005-adm-anon-before.png)
+
+Authorize 없이, 후 (005): 시큐리티가 막고 `authenticationEntryPoint`가 응답
+
+![005 익명 후](docs/images/005-adm-anon.png)
+
+`admin`으로 Authorize, 후 (005): 시큐리티를 통과해 컨트롤러가 응답
+
+![005 admin](docs/images/005-adm-admin.png)
+
+### 확인 질문과 답
+
+- Q. [24]와 [25]의 순서를 바꾸면 어떻게 되나요?
+  - A. 모든 주소가 먼저 `/**`의 `permitAll()`에 걸려서 관리자 규칙이 쓰이지 않습니다. 시큐리티는 누구든 통과시키고, 다시 컨트롤러의 수동 코드만이 막게 됩니다(다음 커밋에서 그 코드를 지우면 완전히 뚫립니다).
+- Q. 컨트롤러에는 아직 `if (!actor.isAdmin()) throw …`가 남아 있는데, 지금은 누가 막고 있나요?
+  - A. 시큐리티입니다. 관리자가 아닌 요청은 컨트롤러에 도착하기 전에 끝나므로, 컨트롤러의 그 코드는 관리자만 지나가며 항상 통과합니다. 쓸모가 없어졌으므로 다음 커밋에서 지웁니다.
+- Q. 전과 후의 응답 본문이 조금 다른데(`"data": null` 유무) 괜찮나요?
+  - A. `resultCode`와 `msg`가 같아서 테스트와 일반적인 클라이언트 처리에는 문제가 없습니다. practiceSecurity5 커밋 015의 필터 응답과 같은 경우입니다.
+- Q. 틀린 `apiKey`로 관리자용 API를 부르면 왜 `401-1`이 아니라 `401-3`인가요?
+  - A. 우리 필터(`CustomAuthenticationFilter`)가 시큐리티의 인가보다 앞에 있기 때문입니다. 필터가 `apiKey`를 확인하다 `401-3`으로 요청을 끝내므로 인가 단계까지 가지 않습니다.
